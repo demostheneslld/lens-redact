@@ -1,0 +1,278 @@
+#!/usr/bin/env python3
+"""Lens Redact v6.0 single-entrypoint CLI.
+
+Usage:
+  lens-redact-run <input.mp4> --outdir <dir> [options]
+
+Default mode (preview-first):
+  Tracks landmarks on downscaled frames, finds the brightest 5s glare segment,
+  runs the compiled Rust eye-preserving redaction engine, and produces:
+    - <outdir>/preview_test_clip.mp4  (or --output-video)
+    - <outdir>/contact_sheet.png      (or --output-sheet, normal + 4x lens zoom)
+    - <outdir>/run_summary_v2.json
+
+Full-video mode (after preview approval):
+  lens-redact-run <input.mp4> --outdir <dir> --full
+"""
+import argparse, json, os, shutil, subprocess, sys, tempfile, time
+
+LEGACY_ROOT = "/home/box/tools/lens-redact"
+SCRIPT_DIR = os.path.dirname(os.path.realpath(__file__))
+
+
+def _is_root(d):
+    return bool(d) and os.path.isfile(os.path.join(d, "Cargo.toml")) and os.path.isdir(os.path.join(d, "src"))
+
+
+def resolve_tool_root():
+    """$LENS_REDACT_HOME -> repo root (script dir or its parent, e.g. scripts/) -> sibling lens-redact dir -> legacy install."""
+    env = os.environ.get("LENS_REDACT_HOME")
+    if env:
+        return os.path.abspath(os.path.expanduser(env))
+    parent = os.path.dirname(SCRIPT_DIR)
+    for c in (SCRIPT_DIR, parent, os.path.join(parent, "lens-redact"),
+              os.path.join(os.path.expanduser("~"), "tools", "lens-redact"), LEGACY_ROOT):
+        if _is_root(c):
+            return c
+    return LEGACY_ROOT
+
+
+def _first_file(paths):
+    for p in paths:
+        if p and os.path.isfile(p):
+            return p
+    return paths[-1]
+
+
+TOOL_ROOT = resolve_tool_root()
+BIN_DIR = SCRIPT_DIR
+DEFAULT_MODEL = os.environ.get("LENS_REDACT_MODEL") or _first_file([
+    os.path.join(TOOL_ROOT, "models", "face_landmarker.task"),
+    os.path.join(LEGACY_ROOT, "models", "face_landmarker.task"),
+])
+RUST_BIN = _first_file([
+    os.path.join(SCRIPT_DIR, "lens-redact"),
+    os.path.join(TOOL_ROOT, "target", "release", "lens-redact"),
+    shutil.which("lens-redact"),
+    "/home/box/tools/bin/lens-redact",
+])
+TRACK_SCRIPT = _first_file([
+    os.path.join(SCRIPT_DIR, "lens-redact-track.py"),
+    os.path.join(TOOL_ROOT, "scripts", "lens-redact-track.py"),
+    "/home/box/tools/bin/lens-redact-track.py",
+])
+
+
+def do_update():
+    """Pull the latest repo (fast-forward only), rebuild, and refresh the installed binary."""
+    if not os.path.isdir(os.path.join(TOOL_ROOT, ".git")):
+        print(f"error: {TOOL_ROOT} is not a git checkout; reinstall with install.sh from a clone.", file=sys.stderr)
+        return 1
+    print(f"Updating {TOOL_ROOT} ...")
+    subprocess.run(["git", "-C", TOOL_ROOT, "pull", "--ff-only"], check=True)
+    env = dict(os.environ)
+    cargo = shutil.which("cargo") or os.path.join(os.path.expanduser("~"), ".cargo", "bin", "cargo")
+    subprocess.run([cargo, "build", "--release"], cwd=TOOL_ROOT, check=True, env=env)
+    built = os.path.join(TOOL_ROOT, "target", "release", "lens-redact")
+    def refresh_binary(dest):
+        if not dest or os.path.realpath(dest) == os.path.realpath(built):
+            return
+        if os.path.islink(dest):
+            os.remove(dest)
+            os.symlink(built, dest)
+        else:
+            tmp = dest + ".tmp"
+            shutil.copy2(built, tmp)
+            os.chmod(tmp, 0o755)
+            os.replace(tmp, dest)
+
+    refresh_binary(RUST_BIN)
+    # Refresh installed copies/links in the usual command directories.
+    home = os.path.expanduser("~")
+    bin_dirs = [os.environ.get("LENS_REDACT_BIN"), os.path.join(home, "tools", "bin"),
+                os.path.join(home, ".local", "bin"), "/home/box/tools/bin"]
+    for d in bin_dirs:
+        if d and os.path.lexists(os.path.join(d, "lens-redact")):
+            refresh_binary(os.path.join(d, "lens-redact"))
+    # Refresh installed script copies that live outside the repo (e.g. ~/tools/bin)
+    for name in ("lens-redact-run", "lens-redact-track.py"):
+        src = os.path.join(TOOL_ROOT, "scripts", name)
+        dst = os.path.join(SCRIPT_DIR, name)
+        if os.path.islink(dst):
+            continue  # symlinked installs always see the repo copy
+        if os.path.isfile(src) and os.path.realpath(src) != os.path.realpath(dst) and os.path.isdir(SCRIPT_DIR):
+            shutil.copy2(src, dst)
+            os.chmod(dst, 0o755)
+    print(subprocess.check_output([built, "--version"], text=True).strip())
+    return 0
+
+
+def find_python():
+    p = os.path.join(TOOL_ROOT, "pyvenv", "bin", "python")
+    if os.path.isfile(p) and os.access(p, os.X_OK):
+        return p
+    return sys.executable
+
+
+def build_contact_sheet(dump_dir, tracks_path, picks, out_sheet, py_bin):
+    code = r'''
+import os, sys, cv2, numpy as np
+dump_dir, tracks_path, picks_str, out_sheet = sys.argv[1:5]
+picks = [int(x) for x in picks_str.split(",") if x.strip()]
+tr_map = {}
+with open(tracks_path) as f:
+    f.readline()
+    for line in f:
+        p = line.split()
+        if not p:
+            continue
+        fidx = int(p[0])
+        if fidx in picks:
+            tr_map[fidx] = [float(x) for x in p[2:]]
+
+col_w = 640
+panels = []
+for fidx in picks:
+    bp = os.path.join(dump_dir, f"before_{fidx}.ppm")
+    ap = os.path.join(dump_dir, f"after_{fidx}.ppm")
+    if not (os.path.exists(bp) and os.path.exists(ap)):
+        continue
+    b = cv2.imread(bp)
+    a = cv2.imread(ap)
+    h, w = b.shape[:2]
+    nh = int(round(h * (col_w / w)))
+    bn = cv2.resize(b, (col_w, nh), interpolation=cv2.INTER_AREA)
+    an = cv2.resize(a, (col_w, nh), interpolation=cv2.INTER_AREA)
+    if fidx in tr_map and tr_map[fidx][0] > 10.0:
+        row = tr_map[fidx]
+        iod, lx, ly, rx, ry = row[0], row[1], row[2], row[4], row[5]
+        cx = 0.5 * (lx + rx)
+        cy = 0.5 * (ly + ry) + 0.06 * iod
+        zx0 = max(0, int(round(cx - 1.05 * iod)))
+        zx1 = min(w, int(round(cx + 1.05 * iod)))
+        zy0 = max(0, int(round(cy - 0.42 * iod)))
+        zy1 = min(h, int(round(cy + 0.42 * iod)))
+    else:
+        zy0, zy1, zx0, zx1 = int(h * 0.14), int(h * 0.72), int(w * 0.14), int(w * 0.94)
+    zh = max(64, int(round((zy1 - zy0) * (col_w / max(1, zx1 - zx0)))))
+    bz = cv2.resize(b[zy0:zy1, zx0:zx1], (col_w, zh), interpolation=cv2.INTER_CUBIC)
+    az = cv2.resize(a[zy0:zy1, zx0:zx1], (col_w, zh), interpolation=cv2.INTER_CUBIC)
+
+    def label_row(left, right, ltxt, rtxt):
+        bar_h = 34
+        row_img = np.zeros((bar_h + left.shape[0], col_w * 2, 3), dtype=np.uint8)
+        row_img[bar_h:, :col_w] = left
+        row_img[bar_h:, col_w:] = right
+        cv2.putText(row_img, ltxt, (12, 24), cv2.FONT_HERSHEY_SIMPLEX, 0.72, (255, 255, 255), 2, cv2.LINE_AA)
+        cv2.putText(row_img, rtxt, (col_w + 12, 24), cv2.FONT_HERSHEY_SIMPLEX, 0.72, (255, 255, 255), 2, cv2.LINE_AA)
+        return row_img
+
+    panels.append(label_row(bn, an, f"Frame {fidx} BEFORE", f"Frame {fidx} AFTER"))
+    panels.append(label_row(bz, az, f"Frame {fidx} BEFORE 4x lens zoom", f"Frame {fidx} AFTER 4x lens zoom"))
+
+if panels:
+    cv2.imwrite(out_sheet, np.vstack(panels))
+'''
+    subprocess.run([py_bin, "-c", code, dump_dir, tracks_path, picks, out_sheet], check=True)
+
+
+def main():
+    ap = argparse.ArgumentParser(description="Lens Redact v6.0: fast compiled Rust reflection- and text-targeted lens redaction")
+    ap.add_argument("input", nargs="?", default=None, help="Source video path")
+    ap.add_argument("--update", action="store_true", help="git pull --ff-only, rebuild, and refresh the installed binary")
+    ap.add_argument("--outdir", default=".", help="Output directory")
+    ap.add_argument("--full", action="store_true", help="Process full video (default: 5s preview on brightest glare)")
+    ap.add_argument("--start-frame", type=int, default=None, help="Override start frame")
+    ap.add_argument("--end-frame", type=int, default=None, help="Override end frame")
+    ap.add_argument("--picks", default=None, help="Comma-separated frame indices for contact sheet")
+    ap.add_argument("--preview-sec", type=float, default=5.0, help="Preview duration in seconds")
+    ap.add_argument("--output-video", default=None, help="Output video filename inside outdir")
+    ap.add_argument("--output-sheet", default="contact_sheet.png", help="Contact sheet filename inside outdir")
+    ap.add_argument("--crf", type=int, default=17, help="H.264 CRF quality (default: 17)")
+    ap.add_argument("--preset", default="fast", help="x264 preset (default: fast)")
+    ap.add_argument("--stride", type=int, default=1, help="MediaPipe tracking frame stride (default: 2)")
+    ap.add_argument("--track-width", type=int, default=480, help="Downscaled tracking width (default: 480)")
+    ap.add_argument("--threads", type=int, default=None, help="Rust worker thread count")
+    ap.add_argument("--model", default=DEFAULT_MODEL, help="MediaPipe face_landmarker.task path")
+    args = ap.parse_args()
+
+    if args.update:
+        sys.exit(do_update())
+    if not args.input:
+        ap.error("input video is required (or use --update)")
+
+    py_bin = find_python()
+    os.makedirs(args.outdir, exist_ok=True)
+    out_video_name = args.output_video or ("redacted_full.mp4" if args.full else "preview_test_clip.mp4")
+    out_video = os.path.join(args.outdir, out_video_name)
+    out_sheet = os.path.join(args.outdir, args.output_sheet)
+    out_summary = os.path.join(args.outdir, "run_summary_v2.json")
+
+    tmpdir = tempfile.mkdtemp(prefix="lens_redact_")
+    try:
+        t0 = time.perf_counter()
+        tracks_path = os.path.join(tmpdir, "tracks.txt")
+        track_sum_path = os.path.join(tmpdir, "track_summary.json")
+        dump_dir = os.path.join(tmpdir, "dump")
+
+        # 1. Fast landmark tracking
+        subprocess.run([
+            py_bin, TRACK_SCRIPT, args.input, tracks_path,
+            "--summary", track_sum_path,
+            "--model", args.model,
+            "--track-width", str(args.track_width),
+            "--stride", str(args.stride),
+            "--preview-sec", str(args.preview_sec),
+        ], check=True, stdout=subprocess.DEVNULL)
+        track_data = json.load(open(track_sum_path))
+
+        picks = args.picks or ",".join(str(x) for x in track_data["picks"])
+
+        # 2. Compiled Rust pixel-accurate redaction engine
+        rust_cmd = [
+            RUST_BIN,
+            "--input", args.input,
+            "--tracks", tracks_path,
+            "--output", out_video,
+            "--crf", str(args.crf),
+            "--preset", args.preset,
+            "--dump-frames", picks,
+            "--dump-dir", dump_dir,
+        ]
+        if args.full:
+            rust_cmd.append("--full")
+        else:
+            if args.start_frame is not None:
+                rust_cmd.extend(["--start-frame", str(args.start_frame)])
+            if args.end_frame is not None:
+                rust_cmd.extend(["--end-frame", str(args.end_frame)])
+        if args.threads is not None:
+            rust_cmd.extend(["--threads", str(args.threads)])
+
+        eng_out = subprocess.check_output(rust_cmd, text=True).strip()
+        eng_data = json.loads(eng_out.splitlines()[-1])
+
+        # 3. Contact sheet (normal + 4x lens zoom)
+        t_sheet0 = time.perf_counter()
+        build_contact_sheet(dump_dir, tracks_path, picks, out_sheet, py_bin)
+        sheet_sec = round(time.perf_counter() - t_sheet0, 3)
+
+        total_sec = round(time.perf_counter() - t0, 3)
+        summary = {
+            "video": out_video,
+            "contact_sheet": out_sheet,
+            "track": track_data,
+            "engine": eng_data,
+            "contact_sheet_seconds": sheet_sec,
+            "total_wall_seconds": total_sec,
+            "effective_total_fps": round(track_data["frames"] / max(1e-6, total_sec), 2),
+        }
+        with open(out_summary, "w") as f:
+            json.dump(summary, f, indent=2)
+        print(json.dumps(summary, indent=2))
+    finally:
+        shutil.rmtree(tmpdir, ignore_errors=True)
+
+
+if __name__ == "__main__":
+    main()

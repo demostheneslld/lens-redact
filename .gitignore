@@ -1,0 +1,11 @@
+target/
+pyvenv/
+models/
+*.mp4
+*.mov
+*.mkv
+*.png
+*.jpg
+*.json
+__pycache__/
+.DS_Store
